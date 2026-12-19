@@ -1,0 +1,7 @@
+streamlit>=1.50
+pandas>=2.0
+numpy
+openpyxl
+altair>=5
+jinja2
+Pillow
