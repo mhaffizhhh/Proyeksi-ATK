@@ -503,71 +503,91 @@ def _pivot(R):
     ]
 
 
+def sba(y, h, alpha=0.2):
+    """Croston-SBA untuk barang yang dipesan putus-putus. Jumlah per kali pesan dihaluskan (alpha), jarak antar pesanan
+    = jumlah bulan / banyak bulan yang ada pesanannya, lalu dikoreksi (1 - alpha/2). Hasil = kebutuhan rata-rata per bulan (datar)."""
+    y = np.asarray(y, float); nz = np.flatnonzero(y > 0)
+    if len(nz) == 0:
+        return np.zeros(h)
+    z = y[nz[0]]
+    for t in nz[1:]:
+        z += alpha * (y[t] - z)
+    return np.repeat((1 - alpha / 2) * z * len(nz) / len(y), h)
+
+
 def proyeksi_jumlah(R, metode=None):
-    """Proyeksi Jumlah Realisasi (angka saja) dengan cara yang sama seperti Pengeluaran (Rp):
-    1) Jumlah Realisasi seluruh barang dijumlahkan per bulan dan diproyeksikan dengan model yang sama (default: model yang dipakai untuk Pengeluaran);
-    2) proyeksi total itu dibagi menurut porsi Jumlah Realisasi N bulan terakhir per Nama Barang, per Cabang, dan per Cabang × Nama Barang.
-    Unit yang berbeda dijumlahkan apa adanya (Rim + Pcs + Roll), jadi angka total hanya gambaran besar."""
+    """Proyeksi Jumlah Realisasi (angka saja) per bulan. Tiap pasangan Cabang × Nama Barang diproyeksikan dari riwayat
+    Jumlah Realisasi-nya sendiri (Croston-SBA, cocok untuk barang yang tidak dipesan tiap bulan). Per Nama Barang dan per Cabang
+    adalah penjumlahan dari pasangan itu, jadi semua tabel cocok. Proyeksi dibulatkan ke bilangan bulat (sisa terbesar)."""
     df, monthly = R["df"], R["monthly"]
-    ms = list(monthly.index)
-    q = df[df["bulan"].notna() & df["qty_pakai"].notna()].groupby("bulan")["qty_pakai"].sum().reindex(ms, fill_value=0.0)
-    if q.sum() <= 0:
+    ms = list(monthly.index); Hn = len(R["future_idx"])
+    d = df[df["bulan"].notna() & df["qty_pakai"].notna()]
+    A = d.pivot_table(index=["cabang", "barang"], columns="bulan", values="qty_pakai", aggfunc="sum", fill_value=0).reindex(columns=ms, fill_value=0.0)
+    A = A[A.sum(axis=1) > 0]
+    if len(A) == 0:
         raise ValueError("Tidak ada Jumlah Realisasi berisi angka.")
-    model = metode if metode in MODELS else R["best_name"]
-    y = q.values.astype(float)
-    fc = MODELS[model](y, len(R["future_idx"]))
-    min_train = R.get("min_train", 3 if len(y) >= 6 else 2)
-    rows = []
-    for name, fn in MODELS.items():
-        a_, p_ = backtest(fn, y, min_train); e = a_ - p_
-        rows.append({"Model": name, "MAE": np.mean(np.abs(e)), "RMSE": np.sqrt(np.mean(e ** 2)),
-                     "MAPE %": np.mean(np.abs(e) / np.where(a_ == 0, np.nan, a_)) * 100})
-    bt = pd.DataFrame(rows).sort_values("MAE").reset_index(drop=True)
-    dfq = df.copy(); dfq["pengeluaran"] = dfq["qty_pakai"]
-    mq = pd.DataFrame({"Pengeluaran": q})
-    Rq = dict(R); Rq.update(df=dfq, monthly=mq, fc=fc)
-    ringkas = _ringkas_total(Rq)
-    ringkas.index = ["Jumlah Realisasi total (semua Cabang dan Nama Barang, Unit dijumlah apa adanya)"]
-    by_barang = _project_by(dfq, mq, "barang", "Nama Barang", Rq, top=500).reset_index()
-    by_cabang = _project_by(dfq, mq, "cabang", "Cabang", Rq, top=500).reset_index()
-    _pivot(Rq)
+    Y = A.values.astype(float)
+    F = np.array([sba(y, Hn) for y in Y])                       # pasangan × bulan proyeksi
+    tgt = [int(round(float(F[:, j].sum()))) for j in range(Hn)]
+    Fi = np.floor(F).astype(int)
+    for j in range(Hn):
+        sisa = tgt[j] - Fi[:, j].sum()
+        if sisa > 0: Fi[np.argsort(-(F[:, j] - Fi[:, j]), kind="stable")[:sisa], j] += 1
+        elif sisa < 0: Fi[np.argsort((F[:, j] - Fi[:, j]), kind="stable")[:-sisa], j] -= 1
+    bd = list(ms[-R["n_recent"]:])
+    kol_p = [f"{lbl([p])} (proyeksi)" for p in R["future_idx"]]
     kol_tot = f"Total proyeksi ({lbl(list(R['future_idx']))})"
-    cek = bool(np.isclose(by_barang[kol_tot].iloc[-1], fc.sum()) and np.isclose(by_cabang[kol_tot].iloc[-1], fc.sum())
-               and np.isclose(Rq["pivot_tbl"][kol_tot].iloc[-1], fc.sum()))
-    # Jumlah barang harus bilangan bulat: proyeksi dibulatkan per bulan dengan metode sisa terbesar,
-    # sehingga jumlah semua Cabang × Nama Barang = total bulanan yang dibulatkan.
-    pv = Rq["pivot_tbl"].copy()
-    pcols = [c for c in pv.columns if str(c).endswith("(proyeksi)")]
-    pair = ~(pv["Cabang"].astype(str).str.startswith("Subtotal ") | (pv["Cabang"] == "TOTAL"))
-    for j, c in enumerate(pcols):
-        x = pv.loc[pair, c].astype(float).values
-        tgt = int(round(float(fc[j])))
-        fl = np.floor(x).astype(int)
-        sisa = tgt - fl.sum()
-        if sisa > 0:
-            fl[np.argsort(-(x - fl), kind="stable")[:sisa]] += 1
-        elif sisa < 0:
-            fl[np.argsort((x - fl), kind="stable")[:-sisa]] -= 1
-        pv.loc[pair, c] = fl
-    for cab in pv.loc[pair, "Cabang"].unique():
-        m = pair & (pv["Cabang"] == cab); r = pv.index[pv["Cabang"] == f"Subtotal {cab}"]
-        for c in pcols: pv.loc[r, c] = pv.loc[m, c].sum()
-    for c in pcols: pv.loc[pv["Cabang"] == "TOTAL", c] = pv.loc[pair, c].sum()
-    pv[kol_tot] = pv[pcols].sum(axis=1)
-    def _agg(tbl, kunci, dimcol):
-        t = tbl.copy(); isi = t[dimcol] != "TOTAL"
-        for c in pcols:
-            if dimcol == "Cabang": t.loc[isi, c] = [pv.loc[pair & (pv["Cabang"] == k), c].sum() for k in t.loc[isi, dimcol]]
-            else: t.loc[isi, c] = [pv.loc[pair & (pv["Nama Barang"] == k), c].sum() for k in t.loc[isi, dimcol]]
-        t.loc[~isi, pcols] = pv.loc[pair, pcols].sum().values
-        t[kol_tot] = t[pcols].sum(axis=1)
+    lab_dasar, lab_porsi = f"Total {lbl(bd)}", f"Porsi % ({lbl(bd)})"
+    lab_akt = f"Total aktual ({lbl(ms)})"
+    TOT = "TOTAL"
+    P = pd.DataFrame(Fi, index=A.index, columns=kol_p)
+    Pb = A[bd].sum(axis=1)
+    def _tabel(aktual, proy, kunci, pakai_aktual_total=False):
+        t = pd.DataFrame(index=aktual.index)
+        for p in (ms if pakai_aktual_total else bd): t[lbl([p])] = aktual[p]
+        if pakai_aktual_total: t[lab_akt] = aktual[ms].sum(axis=1)
+        t[lab_dasar] = aktual[bd].sum(axis=1)
+        t[lab_porsi] = t[lab_dasar] / Pb.sum() * 100 if Pb.sum() else 0.0
+        for k in kol_p: t[k] = proy[k]
+        t[kol_tot] = proy[kol_p].sum(axis=1)
         return t
-    by_cabang = _agg(by_cabang, None, "Cabang")
-    by_barang = _agg(by_barang, None, "Nama Barang")
-    for c in pcols: ringkas[c] = int(round(float(fc[pcols.index(c)])))
-    ringkas[kol_tot] = ringkas[pcols].sum(axis=1)
-    cek = bool(by_barang[kol_tot].iloc[-1] == by_cabang[kol_tot].iloc[-1] == pv[kol_tot].iloc[-1] == ringkas[kol_tot].iloc[0])
-    return {"ringkas": ringkas, "by_barang": by_barang, "by_cabang": by_cabang, "pivot": pv, "metode": model, "bt": bt, "cek": cek}
+    # per Nama Barang
+    tb = _tabel(A.groupby(level="barang").sum(), P.groupby(level="barang").sum(), "barang")
+    tb = tb.sort_values(kol_tot, ascending=False)
+    tb = pd.concat([tb, pd.DataFrame([tb.sum()], index=[TOT])]).rename_axis("Nama Barang").reset_index()
+    # per Cabang
+    tc = _tabel(A.groupby(level="cabang").sum(), P.groupby(level="cabang").sum(), "cabang").sort_values(kol_tot, ascending=False)
+    tc = pd.concat([tc, pd.DataFrame([tc.sum()], index=[TOT])]).rename_axis("Cabang").reset_index()
+    # Cabang × Nama Barang (dengan Subtotal)
+    full = _tabel(A, P, None, True)
+    urut = full.groupby(level="cabang")[lab_akt].sum().sort_values(ascending=False).index
+    baris = []
+    for cab in urut:
+        sub = full.loc[cab].sort_values(lab_akt, ascending=False)
+        for brg, r in sub.iterrows(): baris.append([cab, brg, *r.values])
+        baris.append([f"Subtotal {cab}", "", *sub.sum().values])
+    baris.append([TOT, "", *full.sum().values])
+    pv = pd.DataFrame(baris, columns=["Cabang", "Nama Barang", *full.columns])
+    # ringkasan
+    rg = {lbl([p]): [float(A[p].sum())] for p in ms}
+    rg[lab_dasar] = [float(Pb.sum())]
+    for k in kol_p: rg[k] = [int(P[k].sum())]
+    rg[kol_tot] = [int(P.values.sum())]
+    ringkas = pd.DataFrame(rg, index=["Jumlah Realisasi total (semua Cabang dan Nama Barang, Unit dijumlah apa adanya)"])
+    # backtest 1 langkah pada total bulanan: jumlah proyeksi per pasangan (SBA) vs model total
+    tot = Y.sum(axis=0); mt = R.get("min_train", 3 if len(tot) >= 6 else 2)
+    rows = []
+    def _bt(nama, fn):
+        e = [tot[t] - fn(t) for t in range(mt, len(tot))]; ap = [tot[t] for t in range(mt, len(tot))]
+        e = np.array(e); ap = np.array(ap)
+        rows.append({"Model": nama, "MAE": float(np.abs(e).mean()), "RMSE": float(np.sqrt((e ** 2).mean())),
+                     "MAPE %": float((np.abs(e[ap > 0]) / ap[ap > 0]).mean() * 100) if (ap > 0).any() else np.nan})
+    _bt("SBA per Cabang × Nama Barang (dijumlah)", lambda t: float(sum(sba(y[:t], 1)[0] for y in Y)))
+    for nm, fn in MODELS.items():
+        _bt(f"{nm} (langsung pada total)", lambda t, fn=fn: float(fn(tot[:t], 1)[0]))
+    bt = pd.DataFrame(rows).sort_values("MAE").reset_index(drop=True)
+    cek = bool(tb[kol_tot].iloc[-1] == tc[kol_tot].iloc[-1] == pv[kol_tot].iloc[-1] == ringkas[kol_tot].iloc[0])
+    return {"ringkas": ringkas, "by_barang": tb, "by_cabang": tc, "pivot": pv, "metode": "SBA per Cabang × Nama Barang", "bt": bt, "cek": cek}
 
 
 NAMA_KOL = {"cabang": "Cabang", "barang": "Nama Barang", "unit": "Unit", "ekspedisi": "Ekspedisi"}
@@ -882,9 +902,9 @@ def susun_excel_items(R):
         ex("11 Proyeksi jumlah", "Jumlah Realisasi per Nama Barang: aktual bulan dasar dan proyeksi (proyeksi total × porsi)", pj_["by_barang"])
         ex("11 Proyeksi jumlah", "Jumlah Realisasi per Cabang: aktual bulan dasar dan proyeksi (proyeksi total × porsi)", pj_["by_cabang"])
         ex("11 Proyeksi jumlah", "Jumlah Realisasi per Cabang × Nama Barang: aktual dan proyeksi (proyeksi total × porsi)", pj_["pivot"])
-        ex("11 Proyeksi jumlah", "Backtest model untuk total Jumlah Realisasi", pj_["bt"])
-        ex("11 Proyeksi jumlah", "Cara baca", ["Jumlah Realisasi (angka saja) semua barang dijumlahkan per bulan dan diproyeksikan dengan model yang sama seperti Pengeluaran (Rp); proyeksi total dibagi menurut porsi Jumlah Realisasi N bulan terakhir per Nama Barang, per Cabang, dan per Cabang × Nama Barang.",
-                                                 "Proyeksi dibulatkan ke bilangan bulat per bulan (metode sisa terbesar), jadi jumlah semua Cabang × Nama Barang tepat sama dengan proyeksi total bulanan yang dibulatkan.",
+        ex("11 Proyeksi jumlah", "Backtest 1 langkah pada total Jumlah Realisasi bulanan", pj_["bt"])
+        ex("11 Proyeksi jumlah", "Cara baca", ["Tiap pasangan Cabang × Nama Barang diproyeksikan dari riwayat Jumlah Realisasi-nya sendiri dengan Croston-SBA (cocok untuk barang yang tidak dipesan tiap bulan): jumlah per kali pesan dikali frekuensi bulan yang ada pesanannya, dikoreksi bias. Hasilnya datar per bulan. Barang yang hanya sekali dipesan dalam seluruh riwayat hanya dapat jumlah pesanan ÷ jumlah bulan.",
+                                                 "Per Nama Barang dan per Cabang adalah penjumlahan dari pasangan itu, jadi semua tabel cocok. Proyeksi dibulatkan ke bilangan bulat per bulan (metode sisa terbesar). Kolom Porsi % hanya gambaran sebaran Jumlah Realisasi di bulan dasar, bukan dasar proyeksi.",
                                                  "Unit yang berbeda dijumlahkan apa adanya (Rim + Pcs + Roll), jadi angka TOTAL hanya gambaran besar. Teks di Jumlah Realisasi (Stok Lama, dst.) atau kosong tidak dihitung."])
     except Exception:
         pass
