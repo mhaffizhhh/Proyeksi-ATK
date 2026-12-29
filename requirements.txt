@@ -5,3 +5,4 @@ openpyxl
 altair>=5
 jinja2
 Pillow
+statsmodels
